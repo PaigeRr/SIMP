@@ -1,0 +1,71 @@
+{
+  "schema": 4,
+  "profiles": {
+    "91c4df9a921b4e84a194aebd361bf52e": {
+      "id": "91c4df9a921b4e84a194aebd361bf52e",
+      "name": "jj",
+      "avatar": "",
+      "role": "player",
+      "created_at": "2026-12-30T03:52:25.116641+00:00"
+    }
+  },
+  "devices": {
+    "99ed0121f46043e18f60933acab1fe395c09aae38d49ea55d38b8243cb0aaad6": "91c4df9a921b4e84a194aebd361bf52e"
+  },
+  "categories": [
+    {
+      "id": "city",
+      "name": "City",
+      "icon": "✦",
+      "color": "#d7ad62"
+    },
+    {
+      "id": "village",
+      "name": "Village",
+      "icon": "⌂",
+      "color": "#8bbb99"
+    },
+    {
+      "id": "dungeon",
+      "name": "Dungeon",
+      "icon": "◆",
+      "color": "#d78985"
+    },
+    {
+      "id": "landmark",
+      "name": "Landmark",
+      "icon": "▲",
+      "color": "#a5b6d9"
+    },
+    {
+      "id": "wilderness",
+      "name": "Wilderness",
+      "icon": "✿",
+      "color": "#9cba78"
+    },
+    {
+      "id": "quest",
+      "name": "Quest",
+      "icon": "!",
+      "color": "#c4a5db"
+    }
+  ],
+  "maps": {},
+  "sessions": {
+    "d5b98e957b8a462d8439d57b08ef775c": {
+      "id": "d5b98e957b8a462d8439d57b08ef775c",
+      "name": "Session 1",
+      "created_at": "2026-12-30T03:52:18.087250+00:00",
+      "map_id": null,
+      "messages": []
+    }
+  },
+  "active_session": "d5b98e957b8a462d8439d57b08ef775c",
+  "quests": {},
+  "campaign_day": 1,
+  "routes": {},
+  "sprites": {},
+  "movements": {},
+  "sprite_groups": {},
+  "revision": 2
+}

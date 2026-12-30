@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, Form, HTTPException, Request, Response, UploadFile, File
+from fastapi import FastAPI, Form, HTTPException, Request, Response, UploadFile, File, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
@@ -72,6 +72,8 @@ class NodeInput(BaseModel):
     x: float = Field(ge=0, le=1)
     y: float = Field(ge=0, le=1)
     tabs: list[TabInput] = Field(min_length=1, max_length=30)
+    hidden: bool | None = None
+    group_id: str | None = None
 
 
 class SessionInput(BaseModel):
@@ -90,6 +92,7 @@ class MapChoice(BaseModel):
 class MessageInput(BaseModel):
     session_id: str
     text: str = Field(max_length=2000)
+    sprite_id: str | None = None
 
 
 class QuestInput(BaseModel):
@@ -106,6 +109,7 @@ class QuestInput(BaseModel):
 
 class QuestMessageInput(BaseModel):
     text: str = Field(max_length=2000)
+    sprite_id: str | None = None
 
 
 class CampaignTimeInput(BaseModel):
@@ -131,6 +135,10 @@ class SpriteGroupInput(BaseModel):
     name: str = Field(max_length=80)
 
 
+class LocationGroupInput(BaseModel):
+    name: str = Field(max_length=80)
+
+
 class Store:
     def __init__(self, path):
         self.path = Path(path)
@@ -151,9 +159,9 @@ class Store:
             session = {'id': uid(), 'name': 'Session 1', 'created_at': now(), 'map_id': None, 'messages': []}
             self.data = {'schema': 4, 'profiles': {}, 'devices': {}, 'categories': DEFAULT_CATEGORIES.copy(),
                          'maps': {}, 'sessions': {session['id']: session}, 'active_session': session['id'],
-                         'quests': {}, 'campaign_day': 1, 'routes': {}, 'sprites': {}, 'movements': {}, 'sprite_groups': {}, 'revision': 0}
+                         'quests': {}, 'campaign_day': 1, 'routes': {}, 'sprites': {}, 'movements': {}, 'sprite_groups': {}, 'location_groups': {}, 'revision': 0}
             self.save()
-        defaults = {'quests': {}, 'campaign_day': 1, 'routes': {}, 'sprites': {}, 'movements': {}, 'sprite_groups': {}}
+        defaults = {'quests': {}, 'campaign_day': 1, 'routes': {}, 'sprites': {}, 'movements': {}, 'sprite_groups': {}, 'location_groups': {}}
         if any(key not in self.data for key in defaults) or self.data.get('schema', 1) < 4:
             for key, value in defaults.items():
                 self.data.setdefault(key, value)
@@ -216,13 +224,123 @@ class Store:
             fail(404, 'Quest not found or no longer assigned to you.')
         return quest
 
-    def quest_summary(self, quest):
+    def chat_message(self, profile, text, sprite_id=None):
+        message = {'id': uid(), 'profile_id': profile['id'],
+                   'text': clean(text, 2000, 'Message'), 'created_at': now()}
+        if sprite_id is not None:
+            sprite = self.data['sprites'].get(sprite_id)
+            if not sprite or not (sprite.get('owner_id') == profile['id']
+                                  or (profile['role'] == 'host' and not sprite.get('owner_id'))):
+                fail(403, 'You can only chat as your own sprites.')
+            message.update(sprite_id=sprite['id'], sprite_name=sprite['name'],
+                           sprite_image=sprite.get('image', ''))
+        return message
+
+    def quest_summary(self, quest, profile=None):
         left = quest['due_day'] - self.data['campaign_day']
-        return {**{k: v for k, v in quest.items() if k != 'messages'}, 'days_left': left,
+        result = {**{k: v for k, v in quest.items() if k != 'messages'}, 'days_left': left,
                 'group_ids': quest.get('group_ids', []),
                 'assigned_profile_ids': self.assigned_profiles(quest),
                 'group_names': [self.data['sprite_groups'][g]['name'] for g in quest.get('group_ids', [])
                                 if g in self.data['sprite_groups']]}
+        if profile and profile['role'] != 'host' and quest['node_id'] and not self.node_visible(quest['map_id'], quest['node_id']):
+            result.update(map_id=None, node_id=None)
+        return result
+
+    def node_visible(self, map_id, node_id):
+        item = self.data['maps'].get(map_id)
+        return bool(item and any(n['id'] == node_id and not n.get('hidden', False) for n in item['nodes']))
+
+    def map_summary(self, item, profile):
+        if profile['role'] == 'host':
+            return item
+        return {**item, 'nodes': [n for n in item['nodes'] if not n.get('hidden', False)]}
+
+    def location_groups_for(self, profile):
+        groups = self.data['location_groups']
+        if profile['role'] == 'host':
+            return list(groups.values())
+        visible = {n.get('group_id') for m in self.data['maps'].values()
+                   for n in m['nodes'] if not n.get('hidden', False)}
+        return [g for g in groups.values() if g['id'] in visible]
+
+    def search_sprite_visible(self, sprite, profile):
+        if profile['role'] == 'host':
+            return True
+        return not self.sprite_hidden_on_map(sprite) and (
+            sprite.get('owner_id') == profile['id'] or bool(sprite['map_id'] and sprite['node_id']))
+
+    def search(self, profile, query, offset, limit):
+        terms = query.casefold().split()
+        if not terms:
+            return {'total': 0, 'results': [], 'next_offset': None, 'revision': self.data['revision']}
+        results = []
+        d = self.data
+        categories = {c['id']: c['name'] for c in d['categories']}
+        def match(*values):
+            haystack = ' '.join(str(value or '') for value in values).casefold()
+            return all(term in haystack for term in terms)
+        def excerpt(value):
+            text = ' '.join(str(value or '').split())
+            folded = text.casefold()
+            hits = [folded.find(term) for term in terms if term in folded]
+            start = max(0, min(hits)-45) if hits else 0
+            end = min(len(text), start+210)
+            return ('…' if start else '') + text[start:end] + ('…' if end < len(text) else '')
+        def add(kind, section, title, context, snippet, **fields):
+            results.append({'kind': kind, 'section': section, 'title': title, 'context': context,
+                            'snippet': excerpt(snippet), **fields})
+        for m in d['maps'].values():
+            for n in m['nodes']:
+                if n.get('hidden', False) and profile['role'] != 'host':
+                    continue
+                category = categories.get(n['category'], 'Location')
+                group = d['location_groups'].get(n.get('group_id'), {}).get('name', '')
+                common = (n['title'], category, group, m['name'])
+                for i, tab in enumerate(n['tabs']):
+                    tab_fields = (tab['title'], tab['text'])
+                    if not match(*common, *tab_fields):
+                        continue
+                    if i and match(*common) and not match(*tab_fields):
+                        continue
+                    context = ' · '.join(filter(None, [m['name'], group, tab['title']]))
+                    add('node', 'Locations · '+category, n['title'], context, tab['text'] or tab['title'],
+                        map_id=m['id'], node_id=n['id'], tab_index=i, tab_title=tab['title'],
+                        hidden=bool(n.get('hidden', False)))
+        for sprite in d['sprites'].values():
+            if not self.search_sprite_visible(sprite, profile):
+                continue
+            desc = sprite.get('public_description', '')
+            owner = d['profiles'].get(sprite.get('owner_id'), {}).get('name', 'Host-managed')
+            map_name = d['maps'].get(sprite['map_id'], {}).get('name', '')
+            if match(sprite['name'], desc, owner, map_name):
+                add('sprite', 'Sprites', sprite['name'], ' · '.join(filter(None, [owner, map_name])),
+                    desc, sprite_id=sprite['id'], hidden=self.sprite_hidden_on_map(sprite))
+        for q in d['quests'].values():
+            if not self.quest_visible(q, profile):
+                continue
+            if match(q['title'], q.get('description')):
+                add('quest', 'Quests', q['title'], 'Quest description', q.get('description', ''), quest_id=q['id'])
+        def chat_hits(kind, section, item, title, id_key):
+            for message in item.get('messages', []):
+                sender = d['profiles'].get(message['profile_id'], {}).get('name', 'Unknown player')
+                speaker = message.get('sprite_name') or sender
+                if match(message['text'], speaker, sender, title):
+                    context = title + (' · via '+sender if speaker != sender else '')
+                    add(kind, section, speaker, context, message['text'],
+                        **{id_key: item['id']}, message_id=message['id'], created_at=message['created_at'])
+        for session in d['sessions'].values():
+            chat_hits('session_message', 'Session chat', session, session['name'], 'session_id')
+        for q in d['quests'].values():
+            if self.quest_visible(q, profile):
+                chat_hits('quest_message', 'Quest chat', q, q['title'], 'quest_id')
+        order = {'node': 0, 'sprite': 1, 'quest': 2, 'session_message': 3, 'quest_message': 4}
+        results.sort(key=lambda r: (order[r['kind']], r['section'].casefold(),
+                                    r['created_at'] if 'created_at' in r else r['title'].casefold(),
+                                    r.get('map_id', ''), r.get('tab_index', 0)))
+        end = offset + limit
+        return {'total': len(results), 'results': results[offset:end], 'revision': d['revision'],
+                'next_offset': end if end < len(results) else None}
 
     def node(self, map_id, node_id):
         m = self.find('maps', map_id)
@@ -362,6 +480,22 @@ class Store:
     def can_edit_sprite(self, sprite, profile):
         return bool(profile and (profile['role'] == 'host' or sprite.get('owner_id') == profile['id']))
 
+    def sprite_hidden_on_map(self, sprite):
+        if sprite.get('hidden', False):
+            return True
+        map_id, node_id = sprite['map_id'], sprite['node_id']
+        if not map_id or not node_id:
+            return False
+        movement = self.active_move(sprite['id'])
+        if movement:
+            remaining = movement['elapsed']
+            for leg in movement['legs']:
+                if remaining < leg['days']:
+                    return not all(self.node_visible(map_id, nid) for nid in (leg['from_id'], leg['to_id']))
+                remaining -= leg['days']
+            return not self.node_visible(map_id, movement['destination_id'])
+        return not self.node_visible(map_id, node_id)
+
     def sprite_summary(self, sprite, profile):
         owner_id = sprite.get('owner_id')
         owner = self.data['profiles'].get(owner_id)
@@ -370,9 +504,13 @@ class Store:
             result['group_ids'] = sprite.get('group_ids', [])
         result.update(owner_id=owner_id, owner_name=owner['name'] if owner else None,
                       public_description=sprite.get('public_description', ''),
-                      placed=bool(sprite['map_id'] and sprite['node_id']))
+                      placed=bool(sprite['map_id'] and sprite['node_id']),
+                      hidden=bool(sprite.get('hidden', False)), map_hidden=self.sprite_hidden_on_map(sprite))
         if self.can_edit_sprite(sprite, profile):
             result['private_notes'] = sprite.get('private_notes', '')
+        if profile['role'] != 'host' and result['map_hidden']:
+            return {**result, 'map_id': None, 'node_id': None, 'placed': False,
+                    'x': None, 'y': None, 'in_transit': False}
         if not result['placed']:
             return {**result, 'x': None, 'y': None, 'in_transit': False}
         movement = self.active_move(sprite['id'])
@@ -500,28 +638,58 @@ def create_app(data_dir=None):
             linked = {}
             if profile['role'] != 'host':
                 for q in visible_quests:
-                    if q['map_id'] and q['node_id'] and q['map_id'] != session['map_id']:
+                    if q['map_id'] and q['node_id'] and q['map_id'] != session['map_id'] and store.node_visible(q['map_id'], q['node_id']):
                         linked.setdefault(q['map_id'], set()).add(q['node_id'])
             quest_maps = [{**d['maps'][mid], 'nodes': [n for n in d['maps'][mid]['nodes'] if n['id'] in ids]}
                           for mid, ids in linked.items() if mid in d['maps']]
             payload = {'me': store.public_profile(profile), 'revision': d['revision'],
                        'campaign_day': d['campaign_day'],
-                       'quests': [store.quest_summary(q) for q in visible_quests],
+                       'quests': [store.quest_summary(q, profile) for q in visible_quests],
                        'quest_maps': quest_maps,
-                       'categories': d['categories'],
-                       'maps': [m for m in d['maps'].values() if profile['role'] == 'host' or m['id'] == session['map_id']],
+                       'categories': d['categories'], 'location_groups': store.location_groups_for(profile),
+                       'maps': [store.map_summary(m, profile) for m in d['maps'].values() if profile['role'] == 'host' or m['id'] == session['map_id']],
                        'sessions': [{k:v for k,v in s.items() if k != 'messages'} for s in d['sessions'].values()],
                        'active_session': d['active_session'], 'messages': session['messages'],
                        'session_history': [{'id': s['id'], 'messages': s['messages']} for s in d['sessions'].values()],
                        'profiles': list(d['profiles'].values()),
-                       'routes': [r for r in d['routes'].values() if profile['role']=='host' or r['map_id']==session['map_id']],
+                       'routes': [r for r in d['routes'].values() if profile['role']=='host'
+                                  or (r['map_id']==session['map_id'] and store.node_visible(r['map_id'], r['a'])
+                                      and store.node_visible(r['map_id'], r['b']))],
                        'sprites': [store.sprite_summary(s, profile) for s in d['sprites'].values()
                                    if profile['role']=='host' or s.get('owner_id')==profile['id']
-                                   or (s['map_id'] is not None and s['map_id']==session['map_id'])]}
+                                   or (s['map_id'] is not None and s['map_id']==session['map_id'] and not store.sprite_hidden_on_map(s))]}
             if profile['role']=='host':
                 payload['movement_queue'] = [store.movement_summary(m) for m in d['movements'].values()]
                 payload['sprite_groups'] = list(d['sprite_groups'].values())
             return json.loads(json.dumps(payload))
+
+    @app.get('/api/search')
+    def search(request: Request, response: Response, q: str = Query('', max_length=120),
+               offset: int = Query(0, ge=0), limit: int = Query(150, ge=1, le=200)):
+        response.headers['Cache-Control'] = 'no-store'
+        with store.lock:
+            me = store.profile(request)
+            return store.search(me, q, offset, limit)
+
+    @app.get('/api/search/nodes/{map_id}/{node_id}')
+    def search_node(request: Request, response: Response, map_id: str, node_id: str):
+        response.headers['Cache-Control'] = 'no-store'
+        with store.lock:
+            me = store.profile(request)
+            node = store.node(map_id, node_id)
+            if me['role'] != 'host' and node.get('hidden', False):
+                fail(404, 'Location not found.')
+            return {'node': node, 'map_name': store.data['maps'][map_id]['name']}
+
+    @app.get('/api/search/sprites/{sprite_id}')
+    def search_sprite(request: Request, response: Response, sprite_id: str):
+        response.headers['Cache-Control'] = 'no-store'
+        with store.lock:
+            me = store.profile(request)
+            sprite = store.find('sprites', sprite_id)
+            if not store.search_sprite_visible(sprite, me):
+                fail(404, 'Sprite not found.')
+            return store.sprite_summary(sprite, me)
 
     @app.post('/api/profile')
     async def profile(request: Request, response: Response, name: str = Form(...),
@@ -595,11 +763,54 @@ def create_app(data_dir=None):
             store.save()
             return item
 
-    def node_fields(body):
+    def location_group_name(name, group_id=None):
+        name = clean(name, 80, 'Location group name')
+        if any(g['id'] != group_id and g['name'].casefold() == name.casefold()
+               for g in store.data['location_groups'].values()):
+            fail(409, 'A location group with that name already exists.')
+        return name
+
+    @app.post('/api/location-groups')
+    def add_location_group(request: Request, body: LocationGroupInput):
+        with store.lock:
+            store.profile(request, host=True)
+            group = {'id': uid(), 'name': location_group_name(body.name)}
+            store.data['location_groups'][group['id']] = group
+            store.save()
+            return group
+
+    @app.patch('/api/location-groups/{group_id}')
+    def rename_location_group(request: Request, group_id: str, body: LocationGroupInput):
+        with store.lock:
+            store.profile(request, host=True)
+            group = store.find('location_groups', group_id)
+            group['name'] = location_group_name(body.name, group_id)
+            store.save()
+            return group
+
+    @app.delete('/api/location-groups/{group_id}')
+    def delete_location_group(request: Request, group_id: str):
+        with store.lock:
+            store.profile(request, host=True)
+            store.find('location_groups', group_id)
+            for m in store.data['maps'].values():
+                for n in m['nodes']:
+                    if n.get('group_id') == group_id:
+                        n['group_id'] = None
+            del store.data['location_groups'][group_id]
+            store.save()
+            return {'ok': True}
+
+    def node_fields(body, existing=None):
         category = next((c for c in store.data['categories'] if c['id'] == body.category), None)
         if not category: fail(400, 'Unknown category.')
+        group_id = body.group_id if 'group_id' in body.model_fields_set else (existing or {}).get('group_id')
+        if group_id is not None and group_id not in store.data['location_groups']:
+            fail(400, 'Location group not found.')
         return {'title': clean(body.title, 100, 'Node title'), 'category': category['id'], 'x': body.x, 'y': body.y,
-                'tabs': [{'title': clean(t.title, 60, 'Tab name'), 'text': t.text} for t in body.tabs]}
+                'tabs': [{'title': clean(t.title, 60, 'Tab name'), 'text': t.text} for t in body.tabs],
+                'hidden': body.hidden if body.hidden is not None else bool((existing or {}).get('hidden', False)),
+                'group_id': group_id}
 
     @app.post('/api/maps/{map_id}/nodes')
     def add_node(request: Request, map_id: str, body: NodeInput):
@@ -618,7 +829,7 @@ def create_app(data_dir=None):
             item = store.find('maps', map_id)
             node = next((n for n in item['nodes'] if n['id'] == node_id), None)
             if not node: fail(404, 'Node not found.')
-            node.update(node_fields(body))
+            node.update(node_fields(body, node))
             store.save()
             return node
 
@@ -691,7 +902,7 @@ def create_app(data_dir=None):
             if body.session_id != store.data['active_session']:
                 fail(409, 'The host switched sessions. Please send again in the current session.')
             session = store.find('sessions', body.session_id)
-            msg = {'id': uid(), 'profile_id': me['id'], 'text': clean(body.text, 2000, 'Message'), 'created_at': now()}
+            msg = store.chat_message(me, body.text, body.sprite_id)
             session['messages'].append(msg)
             store.save()
             return msg
@@ -811,13 +1022,13 @@ def create_app(data_dir=None):
                          private_notes: str = Form('', max_length=12000),
                          role: Literal['player','npc'] | None = Form(None),
                          map_id: str | None = Form(None), node_id: str | None = Form(None),
-                         group_ids: str | None = Form(None)):
+                         group_ids: str | None = Form(None), hidden: bool | None = Form(None)):
         name = clean(name, 80, 'Sprite name')
         groups = parse_group_ids(group_ids)
 
         def check_creation(me):
-            if me['role'] != 'host' and (role is not None or map_id or node_id or group_ids is not None):
-                fail(403, 'Only the host can designate, place or group sprites.')
+            if me['role'] != 'host' and (role is not None or map_id or node_id or group_ids is not None or hidden is not None):
+                fail(403, 'Only the host can designate, place, group or hide sprites.')
             if group_ids is not None:
                 store.group_ids(groups)
             if bool(map_id) != bool(node_id):
@@ -833,7 +1044,7 @@ def create_app(data_dir=None):
             check_creation(me)
             sprite = {'id': uid(), 'name': name, 'role': role or 'player',
                       'map_id': map_id or None, 'node_id': node_id or None, 'image': url,
-                      'owner_id': me['id'], 'public_description': public_description,
+                      'owner_id': me['id'], 'public_description': public_description, 'hidden': bool(hidden),
                       'private_notes': private_notes, 'group_ids': store.group_ids(groups) if group_ids is not None else []}
             store.data['sprites'][sprite['id']] = sprite
             store.save()
@@ -846,7 +1057,7 @@ def create_app(data_dir=None):
                           image: UploadFile | None = File(None),
                           public_description: str | None = Form(None, max_length=12000),
                           private_notes: str | None = Form(None, max_length=12000),
-                          group_ids: str | None = Form(None)):
+                          group_ids: str | None = Form(None), hidden: bool | None = Form(None)):
         name = clean(name, 80, 'Sprite name')
         groups = parse_group_ids(group_ids)
         form = await request.form()
@@ -854,8 +1065,8 @@ def create_app(data_dir=None):
         def check_edit(me, sprite):
             if not store.can_edit_sprite(sprite, me):
                 fail(403, 'You can only edit sprites that you uploaded.')
-            if me['role'] != 'host' and (role is not None or map_id or node_id or group_ids is not None):
-                fail(403, 'Only the host can designate, reposition or group sprites.')
+            if me['role'] != 'host' and (role is not None or map_id or node_id or group_ids is not None or hidden is not None):
+                fail(403, 'Only the host can designate, reposition, group or hide sprites.')
             if group_ids is not None:
                 store.group_ids(groups)
             if map_id and not node_id:
@@ -889,6 +1100,8 @@ def create_app(data_dir=None):
             sprite['name'] = name
             if role is not None:
                 sprite['role'] = role
+            if hidden is not None:
+                sprite['hidden'] = hidden
             if group_ids is not None:
                 sprite['group_ids'] = store.group_ids(groups)
             if 'public_description' in form:
@@ -1021,8 +1234,7 @@ def create_app(data_dir=None):
         with store.lock:
             me = store.profile(request)
             quest = store.quest_for(quest_id, me)
-            message = {'id': uid(), 'profile_id': me['id'],
-                       'text': clean(body.text, 2000, 'Message'), 'created_at': now()}
+            message = store.chat_message(me, body.text, body.sprite_id)
             quest['messages'].append(message)
             store.save()
             return message

@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Simple Interactive Map Project</title>
   <link rel="icon" type="image/png" href="/static/appicon.png">
-  <link rel="stylesheet" href="/static/styles.css?v=9">
+  <link rel="stylesheet" href="/static/styles.css?v=13">
 </head>
 <body>
 <header class="topbar">
   <a class="brand" href="/" aria-label="Simple Interactive Map Project home"><img src="/static/appicon.png" class="brand-icon" width="32" height="32" alt=""><span class="brand-title">Simple Interactive <span class="brand-accent">Map Project</span></span></a>
   <div class="session-top" id="top-session" hidden><span class="eyebrow">ACTIVE SESSION</span><strong id="session-title">Session 1</strong><span class="live-dot"></span></div>
-  <div class="top-actions"><span id="connection" class="status offline" role="status" hidden>Reconnecting…</span><button class="btn quiet" id="profile-btn">Profile</button></div>
+  <div class="top-actions"><span id="connection" class="status offline" role="status" hidden>Reconnecting…</span><button class="btn quiet" id="global-search-btn" title="Search the entire campaign" aria-label="Search the entire campaign"><span aria-hidden="true">⌕</span><span class="global-search-label">Search all</span></button><button class="btn quiet" id="profile-btn">Profile</button></div>
 </header>
 <main class="app">
   <aside class="sidebar">
@@ -25,7 +25,7 @@
       <div id="map-list" class="map-list"></div>
     </section>
     <section class="nav-section locations">
-      <div class="line"><h2>Locations</h2><span id="node-count" class="counter">0</span></div>
+      <div class="line"><h2>Locations</h2><div class="location-tools"><button class="btn quiet host-only" id="location-groups-btn" type="button" title="Manage location groups">Groups</button><span id="node-count" class="counter">0</span></div></div>
       <input id="search" class="search" type="search" placeholder="Find a location…" aria-label="Find a location">
       <div id="nodes" class="node-list"></div>
     </section>
@@ -44,6 +44,14 @@
       <div class="map-heading"><div class="eyebrow">MAP</div><h1 id="map-title">Map Title Placeholder</h1><div id="map-meta" class="subtle">A shared map for your campaign</div></div>
       <div class="map-actions">
         <button id="toggle-node-labels" class="btn quiet" type="button" aria-pressed="true" title="Toggle node names on the map" hidden>Names: On</button>
+        <div id="category-visibility" class="visibility-control" hidden>
+          <button id="toggle-categories" type="button" class="btn quiet" aria-expanded="false" aria-controls="category-menu" title="Choose which location categories appear on your map">Visibility ▾</button>
+          <div id="category-menu" class="visibility-menu" hidden>
+            <div class="line"><strong>Show categories</strong><button type="button" class="icon-btn" id="close-categories" aria-label="Close category filter">×</button></div>
+            <div class="line visibility-actions"><button type="button" class="btn quiet" id="show-all-categories">Select all</button><button type="button" class="btn quiet" id="hide-all-categories">Deselect all</button></div>
+            <div id="category-checks" class="category-checks"></div>
+          </div>
+        </div>
         <button id="return-map" class="btn quiet" hidden>← Session map</button>
         <button id="edit-mode" class="btn host-only" disabled>✎ &nbsp; Edit nodes</button>
         <button id="route-mode" class="btn host-only" hidden>↔ Connect routes</button>
@@ -74,7 +82,7 @@
     <section id="chat-panel" class="side-panel" role="tabpanel" aria-labelledby="side-chat-tab">
       <div class="chat-heading"><div class="line"><h2>Session chat</h2><button id="jump-active-chat" class="btn quiet chat-jump" title="Jump to the end of the active session">Active ↓</button></div><span id="chat-session" class="subtle">Current session</span></div>
       <div id="messages" class="messages" aria-live="polite"></div>
-      <form id="chat-form" class="chat-form"><label for="chat-input" class="sr-only">Message</label><textarea id="chat-input" placeholder="Message your party…" rows="2" maxlength="2000"></textarea><div class="line"> <button type="submit" class="btn primary">Send <span>↗</span></button></div></form>
+      <form id="chat-form" class="chat-form"><label for="chat-input" class="sr-only">Message</label><textarea id="chat-input" placeholder="Message your party…" rows="2" maxlength="2000"></textarea><div class="line"><div class="chat-sender"><label for="chat-sender">As</label><select id="chat-sender" aria-label="Send session chat as"><option value="">Your username</option></select></div><button type="submit" class="btn primary">Send <span>↗</span></button></div></form>
       <div class="party"><div class="line"><span class="eyebrow">PARTY MEMBERS</span><span id="party-count" class="counter">0</span></div><div id="party-list" class="party-list"></div></div>
     </section>
     <section id="quests-panel" class="side-panel" role="tabpanel" aria-labelledby="side-quests-tab" hidden>
@@ -90,7 +98,7 @@
         <div id="quest-chat-panel" class="side-panel" role="tabpanel" aria-labelledby="quest-chat-tab" hidden>
           <div id="quest-chat-note" class="quest-chat-note"><span>◆</span> Private to assigned players and the host.</div>
           <div id="quest-messages" class="messages" aria-live="polite"></div>
-          <form id="quest-chat-form" class="chat-form"><label for="quest-chat-input" class="sr-only">Quest message</label><textarea id="quest-chat-input" placeholder="Message your quest group…" rows="2" maxlength="2000"></textarea><div class="line"><span class="subtle">Quest chat only</span><button class="btn primary" type="submit">Send ↗</button></div></form>
+          <form id="quest-chat-form" class="chat-form"><label for="quest-chat-input" class="sr-only">Quest message</label><textarea id="quest-chat-input" placeholder="Message your quest group…" rows="2" maxlength="2000"></textarea><div class="line"><div class="chat-sender"><label for="quest-chat-sender">As</label><select id="quest-chat-sender" aria-label="Send quest chat as"><option value="">Your username</option></select></div><button class="btn primary" type="submit">Send ↗</button></div></form>
         </div>
       </div>
     </section>
@@ -99,6 +107,6 @@
 <dialog id="modal"><div id="modal-content"></div></dialog>
 <div id="day-notice" class="day-notice" role="status" aria-live="polite" hidden><span class="time-icon">◷</span><div><strong id="day-notice-title"></strong><div id="day-notice-detail" class="subtle"></div></div><button id="dismiss-day-notice" class="close" aria-label="Dismiss time update">×</button></div>
 <div id="toast" role="status" aria-live="polite"></div>
-<script src="/static/app.js?v=10"></script>
+<script src="/static/app.js?v=13"></script>
 </body>
 </html>
